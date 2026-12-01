@@ -1,0 +1,15 @@
+{
+  "sites": [
+    {"site": "orchard", "name": "果园阅读点"},
+    {"site": "bridge", "name": "桥边阅读点"}
+  ],
+  "staff": [
+    {"username": "clerk01", "name": "经办员甲", "role": "clerk"},
+    {"username": "review01", "name": "复核员乙", "role": "reviewer"}
+  ],
+  "learners": [
+    {"reference": "sheet-01", "name": "小禾"},
+    {"reference": "sheet-02", "name": "小禾"}
+  ],
+  "terminal_label": "阅读室数字键盘"
+}
