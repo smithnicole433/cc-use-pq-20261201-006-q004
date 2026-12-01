@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import audit, desk, directory, intake, interventions, protocol as p, sessions, signin, throttle
+from . import (
+    audit, desk, directory, handoff, intake, interventions, protocol as p, sessions, signin, throttle,
+)
 from .storage import Store, Transaction
 
 AUTH_STAFF = "staff"
@@ -45,6 +47,7 @@ AFTER_ID = p.OptionalField(p.ID, "")
 AFTER_SITE = p.OptionalField(p.SITE, "")
 SEQUENCE = p.number(0, 2 ** 63 - 1)
 PERMIT_STATE = p.option("submitted", "approved", "collected", "cancelled", "expired")
+HANDOFF_STATE = p.option("planned", "completed", "cancelled")
 
 
 def register_staff(
@@ -174,6 +177,37 @@ OPERATIONS = {
         "after": AFTER_ID,
         "limit": PAGE_SIZE,
     }),
+    "handoffs/plan": Operation(AUTH_STAFF, handoff.plan, {
+        "site": p.SITE,
+        "old_terminal_id": p.ID,
+        "new_terminal_id": p.ID,
+        "reason": p.REASON,
+    }, 201),
+    "handoffs/confirm": Operation(AUTH_STAFF, handoff.confirm, {
+        "site": p.SITE,
+        "handoff_id": p.ID,
+        "reason": p.REASON,
+    }),
+    "handoffs/health": Operation(AUTH_STAFF, handoff.health_staff, {
+        "site": p.SITE,
+        "handoff_id": p.ID,
+        "healthy": p.OptionalField(p.truth, True),
+    }),
+    "handoffs/cancel": Operation(AUTH_STAFF, handoff.cancel, {
+        "site": p.SITE,
+        "handoff_id": p.ID,
+        "reason": p.REASON,
+    }),
+    "handoffs/list": Operation(AUTH_STAFF, handoff.list_page, {
+        "site": p.SITE,
+        "after": AFTER_ID,
+        "limit": PAGE_SIZE,
+        "state": p.OptionalField(HANDOFF_STATE, None),
+    }),
+    "handoffs/show": Operation(AUTH_STAFF, handoff.show, {
+        "site": p.SITE,
+        "handoff_id": p.ID,
+    }),
     "permits/create": Operation(AUTH_STAFF, desk.create, {
         "site": p.SITE,
         "member_id": p.ID,
@@ -217,6 +251,9 @@ OPERATIONS = {
         "code": p.PICKUP,
         "badge": p.BADGE,
         "next_pin": p.new_pin,
+    }),
+    "terminal/health": Operation(AUTH_TERMINAL, handoff.health, {
+        "healthy": p.OptionalField(p.truth, True),
     }),
     "member/begin": Operation(AUTH_TERMINAL, signin.begin, {}),
     "member/login": Operation(AUTH_TERMINAL, signin.member_login, {

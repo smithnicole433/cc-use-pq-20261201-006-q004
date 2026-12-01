@@ -39,12 +39,15 @@ def hold(tx: Transaction, actor: StaffActor, *, site: str, member_id: str, reaso
 def desk_terminal(tx: Transaction, actor: StaffActor, *, site: str, terminal_id: str, roles: tuple) -> TerminalActor:
     actor.role(tx, site, *roles)
     terminal = tx.one(
-        "SELECT terminal_id, site, revision FROM terminal WHERE terminal_id=? AND site=? AND enabled=1",
+        "SELECT terminal_id, site, revision, staged FROM terminal "
+        "WHERE terminal_id=? AND site=? AND enabled=1",
         (terminal_id, site),
     )
     if terminal is None:
         raise missing("可用终端")
-    return TerminalActor(terminal["terminal_id"], terminal["site"], terminal["revision"])
+    return TerminalActor(
+        terminal["terminal_id"], terminal["site"], terminal["revision"], bool(terminal["staged"]),
+    )
 
 
 def active_receipt(tx: Transaction, terminal: TerminalActor) -> Row | None:
@@ -59,11 +62,19 @@ def active_receipt(tx: Transaction, terminal: TerminalActor) -> Row | None:
 def terminal_status(tx: Transaction, actor: StaffActor, *, site: str, terminal_id: str) -> dict:
     terminal = desk_terminal(tx, actor, site=site, terminal_id=terminal_id, roles=("clerk", "reviewer"))
     seat = active_receipt(tx, terminal)
+    cited = tx.one(
+        "SELECT handoff_id FROM terminal_handoff WHERE site=? AND state='planned' "
+        "AND (old_terminal_id=? OR new_terminal_id=?)",
+        (site, terminal.terminal_id, terminal.terminal_id),
+    )
     return {
         "terminal_id": terminal.terminal_id,
         "site": terminal.site,
+        "staged": bool(terminal.staged),
+        "accepting_seats": not terminal.staged,
         "occupied": seat is not None,
         "seat": dict(seat) if seat else None,
+        "handoff_id": cited["handoff_id"] if cited else None,
     }
 
 
@@ -114,16 +125,33 @@ def workload(tx: Transaction, actor: StaffActor, *, site: str) -> dict:
         (site, tx.now),
     )
     terminals = tx.one(
-        "SELECT count(*) FILTER (WHERE terminal.enabled=1) AS available, "
+        "SELECT count(*) FILTER (WHERE terminal.enabled=1 AND terminal.staged=0) AS available, "
+        "count(*) FILTER (WHERE terminal.enabled=1 AND terminal.staged=1) AS staged, "
         "count(*) FILTER (WHERE s.expires_at>? AND s.last_seen>?) AS occupied "
         "FROM terminal LEFT JOIN member_session AS s ON s.terminal_id=terminal.terminal_id "
         "AND s.ended_at IS NULL WHERE terminal.site=?",
         (tx.now, tx.now - sessions.IDLE_AGE, site),
     )
+    handoff = tx.one(
+        "SELECT count(*) FILTER (WHERE state='planned') AS planned, "
+        "count(*) FILTER (WHERE state='completed') AS completed "
+        "FROM terminal_handoff WHERE site=?",
+        (site,),
+    )
+    regard = tx.one(
+        "SELECT count(*) FILTER (WHERE handed_off='reviewer_required' AND state='submitted') "
+        "AS awaiting_review, "
+        "count(*) FILTER (WHERE handed_off='pending_review' AND state='submitted') AS still_submitted, "
+        "count(*) FILTER (WHERE handed_off='invalidated') AS invalidated, "
+        "count(*) AS relabelled "
+        "FROM permit WHERE site=? AND handed_off <> 'none'",
+        (site,),
+    )
     return {
         "site": site,
         "sampled_at": tx.now,
         "roster": dict(roster),
-        "permits": dict(permits),
+        "permits": {**dict(permits), **dict(regard)},
         "terminals": dict(terminals),
+        "handoffs": dict(handoff),
     }

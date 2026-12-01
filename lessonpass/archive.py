@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import audit, desk, sessions, throttle
+from . import audit, desk, handoff, sessions, throttle
 from .crypto import Secrets
 from .protocol import conflict
 from .storage import SCHEMA_VERSION, Store
@@ -111,13 +111,14 @@ def quarantine(store: Store, owner_password: str) -> dict:
             sessions.close_seats(tx, reason, site=site["code"])
             sessions.close_challenges(tx, site=site["code"])
             desk.cancel_scope(tx, reason, actor="system", site=site["code"])
+            handoff.cancel_pending(tx, actor="system", cause=reason, site=site["code"])
         tx.execute("UPDATE staff SET enabled=owner, reset_required=1-owner, epoch=epoch+1")
         tx.execute(
             "UPDATE staff SET password=? WHERE owner=1",
             (tx.secrets.protect("staff-password", owner_password),),
         )
         tx.execute("UPDATE member SET held=1, epoch=epoch+1 WHERE epoch>0")
-        tx.execute("UPDATE terminal SET enabled=0, revision=revision+1 WHERE enabled=1")
+        tx.execute("UPDATE terminal SET enabled=0, staged=0, revision=revision+1 WHERE enabled=1")
         tx.execute("UPDATE site SET enabled=0 WHERE enabled=1")
         throttle.clear(tx, throttle.STAFF_ACCOUNT, tx.secrets.index("staff-account", owner["username"]))
         throttle.clear(tx, throttle.STAFF_TOTAL, "all")

@@ -10,8 +10,16 @@ from pathlib import Path
 from .crypto import Secrets
 from .protocol import Denied, Problem
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_UNIX_TIME = 253402300799
+
+# 版本 1 数据库在原地补列；交接表与索引随后由 schema.sql 以 IF NOT EXISTS 建立。
+MIGRATION_1_TO_2 = (
+    "ALTER TABLE terminal ADD COLUMN staged INTEGER NOT NULL DEFAULT 0 "
+    "CHECK(staged IN (0, 1))",
+    "ALTER TABLE permit ADD COLUMN handed_off TEXT NOT NULL DEFAULT 'none' "
+    "CHECK(handed_off IN ('none', 'reviewer_required', 'pending_review', 'invalidated'))",
+)
 
 
 @dataclass(frozen=True)
@@ -52,11 +60,12 @@ class Store:
         db = self.connection(create=True)
         try:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise RuntimeError("数据库结构版本不受支持")
             db.execute("PRAGMA journal_mode = WAL")
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-            db.executescript("BEGIN IMMEDIATE;\n" + schema)
+            upgrade = "".join(statement + ";\n" for statement in MIGRATION_1_TO_2) if version == 1 else ""
+            db.executescript("BEGIN IMMEDIATE;\n" + upgrade + schema)
             proof = self.secrets.index("database", "lessonpass-v1")
             db.execute("INSERT OR IGNORE INTO service_settings VALUES ('key_check', ?)", (proof,))
             self._check_key(db)

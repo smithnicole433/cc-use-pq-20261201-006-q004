@@ -39,6 +39,7 @@ class TerminalActor:
     terminal_id: str
     site: str
     revision: int
+    staged: bool = False
 
 
 def staff_actor(tx: Transaction, bearer: str | None) -> StaffActor:
@@ -68,14 +69,14 @@ def terminal_actor(tx: Transaction, bearer: str | None) -> TerminalActor:
         raise unauthenticated()
     digest = tx.secrets.index("terminal", bearer)
     row = tx.one(
-        "SELECT terminal.terminal_id, terminal.site, terminal.revision "
+        "SELECT terminal.terminal_id, terminal.site, terminal.revision, terminal.staged "
         "FROM terminal JOIN site ON site.code=terminal.site "
         "WHERE digest=? AND terminal.enabled=1 AND site.enabled=1",
         (digest,),
     )
     if row is None:
         raise unauthenticated()
-    return TerminalActor(row["terminal_id"], row["site"], row["revision"])
+    return TerminalActor(row["terminal_id"], row["site"], row["revision"], bool(row["staged"]))
 
 
 def issue_staff(tx: Transaction, user: Row) -> dict:
@@ -128,6 +129,8 @@ def sweep_seat(tx: Transaction, terminal: TerminalActor) -> bool:
 
 
 def require_vacant(tx: Transaction, terminal: TerminalActor) -> None:
+    if terminal.staged:
+        raise conflict("terminal_not_accepting", "该设备尚未接管，暂不能使用")
     if sweep_seat(tx, terminal):
         raise conflict("terminal_occupied", "请先退出当前席位")
 
@@ -228,7 +231,7 @@ def validated_seat(tx: Transaction, terminal: TerminalActor, bearer: str | None)
         raise unauthenticated()
     reason = time_limit(tx, row)
     if (
-        row["epoch"] != row["current_epoch"] or row["terminal_revision"] != terminal.revision
+        terminal.staged or row["epoch"] != row["current_epoch"] or row["terminal_revision"] != terminal.revision
         or row["held"] or not row["registered"] or row["registration_revision"] != row["current_registration"]
     ):
         reason = "identity_changed"

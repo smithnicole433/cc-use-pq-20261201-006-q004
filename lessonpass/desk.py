@@ -13,8 +13,12 @@ MAX_PICKUP_FAILURES = 5
 
 VIEW = (
     "permit_id", "member_id", "site", "terminal_id", "kind", "reason", "requested_by", "reviewed_by",
-    "state", "created_at", "expires_at", "updated_at",
+    "state", "handed_off", "created_at", "expires_at", "updated_at",
 )
+
+
+def new_id() -> str:
+    return crypto.random_id()
 
 
 def fetch(tx: Transaction, site: str, permit_id: str) -> Row:
@@ -130,19 +134,23 @@ def create(
         raise missing("可用终端")
     if (kind == "initial") != (registration["epoch"] == 0):
         raise conflict("wrong_issuance_kind", "申请类型与凭据状态不符")
+    if terminal["staged"]:
+        raise conflict("terminal_staged", "该设备正在准备交接，暂不能受理新的申请")
     previous = tx.one(
         "SELECT * FROM permit WHERE member_id=? AND state IN ('submitted','approved')",
         (member_id,),
     )
     if previous and not mark_expired(tx, previous):
         raise conflict("permit_already_open", "学员已有尚未完成的领用申请")
-    permit_id = crypto.random_id()
+    permit_id = new_id()
     tx.execute(
-        "INSERT INTO permit(permit_id, member_id, site, terminal_id, terminal_revision, "
-        "registration_revision, expected_epoch, kind, reason, requested_by, state, "
-        "created_at, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?)",
-        (permit_id, member_id, site, terminal_id, terminal["revision"], registration["revision"],
-         registration["epoch"], kind, reason, actor.username, tx.now, tx.now + REQUEST_AGE, tx.now),
+        "INSERT INTO permit(permit_id, member_id, site, terminal_id, "
+        "terminal_revision, registration_revision, expected_epoch, kind, reason, requested_by, "
+        "state, created_at, expires_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?)",
+        (permit_id, member_id, site, terminal_id, terminal["revision"],
+         registration["revision"], registration["epoch"], kind, reason, actor.username,
+         tx.now, tx.now + REQUEST_AGE, tx.now),
     )
     audit.record(
         tx, "permit_submitted", actor=actor.username, subject=member_id, site=site,
@@ -162,14 +170,20 @@ def approve(tx: Transaction, actor: StaffActor, *, site: str, permit_id: str) ->
         raise conflict("separate_reviewer_required", "经办与复核必须由不同人员完成")
     code = crypto.lookup_code()
     digest = tx.secrets.index("pickup", code)
+    # 换机后重新签发沿用原已复核审批的剩余时限，不能借换机延长。
+    deadline = tx.now + PICKUP_AGE
+    if permit["handed_off"] == "reviewer_required":
+        deadline = min(deadline, permit["expires_at"])
     tx.execute(
-        "UPDATE permit SET state='approved', reviewed_by=?, pickup_digest=?, expires_at=?, updated_at=? "
-        "WHERE permit_id=?",
-        (actor.username, digest, tx.now + PICKUP_AGE, tx.now, permit_id),
+        "UPDATE permit SET state='approved', reviewed_by=?, pickup_digest=?, expires_at=?, "
+        "handed_off='none', updated_at=? WHERE permit_id=?",
+        (actor.username, digest, deadline, tx.now, permit_id),
     )
     audit.record(
         tx, "permit_approved", actor=actor.username, subject=permit["member_id"], site=site,
-        detail={"permit_id": permit_id},
+        detail={"permit_id": permit_id, "terminal_id": permit["terminal_id"],
+                "terminal_revision": permit["terminal_revision"],
+                "relabelled": permit["handed_off"] != "none", "expires_at": deadline},
     )
     return {**read_view(fetch(tx, site, permit_id)), "pickup_code": code}
 
@@ -220,6 +234,84 @@ def find_pickup(tx: Transaction, terminal: TerminalActor, code: str) -> Row | No
     )
 
 
+def relabel_permits(
+    tx: Transaction,
+    *,
+    handoff_id: str,
+    old_terminal: Row,
+    new_terminal: Row,
+    actor: str,
+) -> int:
+    """把旧机上尚未领取的许可改绑到接管后的新设备，保留原审批来源和剩余时限。
+
+    - 尚未复核的申请仍按新设备继续待复核，不因换机跳过复核；
+    - 已复核但尚未领取的申请回交复核员按新设备重新签发，旧码立即作废；
+    - 已取消、已超期或名册资格已经变化的申请不会因换机重新出现。
+    """
+    rows = tx.rows(
+        "SELECT * FROM permit WHERE site=? AND terminal_id=? AND state IN ('submitted','approved') "
+        "ORDER BY created_at, permit_id",
+        (old_terminal["site"], old_terminal["terminal_id"]),
+    )
+    requeued = 0
+    for row in rows:
+        if mark_expired(tx, row):
+            tx.execute("UPDATE permit SET handed_off='invalidated' WHERE permit_id=?", (row["permit_id"],))
+            continue
+        registration = get_registration(tx, row["site"], row["member_id"])
+        if (
+            registration is None or not registration["enabled"]
+            or registration["revision"] != row["registration_revision"]
+            or registration["epoch"] != row["expected_epoch"]
+        ):
+            transition(tx, row, "cancelled", actor=actor, cause="eligibility_changed")
+            tx.execute("UPDATE permit SET handed_off='invalidated' WHERE permit_id=?", (row["permit_id"],))
+            continue
+        # 旧码已被复核员交给旧机旁的学员，不能让同一串码在新机上继续有效。
+        surrendered = row["state"] == "approved"
+        if surrendered:
+            tx.execute(
+                "UPDATE permit SET state='submitted', reviewed_by=NULL, pickup_digest=NULL, "
+                "handed_off='reviewer_required', updated_at=? WHERE permit_id=?",
+                (tx.now, row["permit_id"]),
+            )
+            requeued += 1
+        else:
+            tx.execute(
+                "UPDATE permit SET handed_off='pending_review', updated_at=? WHERE permit_id=?",
+                (tx.now, row["permit_id"]),
+            )
+        tx.execute(
+            "UPDATE permit SET terminal_id=?, terminal_revision=?, updated_at=? WHERE permit_id=?",
+            (new_terminal["terminal_id"], new_terminal["revision"], tx.now, row["permit_id"]),
+        )
+        tx.execute(
+            "INSERT INTO handoff_requeue(permit_id, handoff_id, previous_terminal_id, "
+            "previous_terminal_revision, new_terminal_id, new_terminal_revision, original_expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(permit_id) DO UPDATE SET handoff_id=excluded.handoff_id, "
+            "previous_terminal_id=excluded.previous_terminal_id, "
+            "previous_terminal_revision=excluded.previous_terminal_revision, "
+            "new_terminal_id=excluded.new_terminal_id, "
+            "new_terminal_revision=excluded.new_terminal_revision, "
+            "original_expires_at=excluded.original_expires_at",
+            (row["permit_id"], handoff_id, old_terminal["terminal_id"], old_terminal["revision"],
+             new_terminal["terminal_id"], new_terminal["revision"], row["expires_at"]),
+        )
+        audit.record(
+            tx, "permit_relabelled", actor=actor, subject=row["member_id"], site=row["site"],
+            detail={"permit_id": row["permit_id"], "handoff_id": handoff_id,
+                    "from_terminal_id": old_terminal["terminal_id"],
+                    "from_terminal_revision": old_terminal["revision"],
+                    "to_terminal_id": new_terminal["terminal_id"],
+                    "to_terminal_revision": new_terminal["revision"],
+                    "previous_state": "approved" if surrendered else "submitted",
+                    "previous_reviewer": row["reviewed_by"],
+                    "expires_at": row["expires_at"]},
+        )
+    return requeued
+
+
 def fail_pickup(tx: Transaction, terminal: TerminalActor, permit: Row | None) -> None:
     throttle.fail(tx, throttle.PICKUP_TERMINAL, terminal.terminal_id)
     if permit is not None:
@@ -248,6 +340,7 @@ def collect(tx: Transaction, terminal: TerminalActor, *, code: str, badge: str, 
     if (
         not registration or not registration["enabled"] or registration["revision"] != permit["registration_revision"]
         or permit["terminal_revision"] != terminal.revision or permit["expected_epoch"] != member["epoch"]
+        or permit["terminal_id"] != terminal.terminal_id
     ):
         transition(tx, permit, "cancelled", actor=terminal.terminal_id, cause="eligibility_changed")
         raise unauthenticated()

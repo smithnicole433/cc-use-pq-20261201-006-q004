@@ -47,8 +47,43 @@ CREATE TABLE IF NOT EXISTS terminal (
     label TEXT NOT NULL,
     digest TEXT UNIQUE NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+    staged INTEGER NOT NULL DEFAULT 0 CHECK(staged IN (0, 1)),
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS terminal_handoff (
+    handoff_id TEXT PRIMARY KEY,
+    site TEXT NOT NULL REFERENCES site(code),
+    old_terminal_id TEXT NOT NULL REFERENCES terminal(terminal_id),
+    new_terminal_id TEXT NOT NULL REFERENCES terminal(terminal_id),
+    old_terminal_revision INTEGER NOT NULL CHECK(old_terminal_revision > 0),
+    new_terminal_revision INTEGER NOT NULL CHECK(new_terminal_revision > 0),
+    state TEXT NOT NULL CHECK(state IN ('planned', 'completed', 'cancelled')),
+    reason TEXT NOT NULL,
+    requested_by TEXT NOT NULL REFERENCES staff(username),
+    confirmed_by TEXT REFERENCES staff(username),
+    cancelled_by TEXT REFERENCES staff(username),
+    cancel_reason TEXT,
+    health_at INTEGER,
+    health_by TEXT,
+    health_passed INTEGER CHECK(health_passed IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    cancelled_at INTEGER,
+    CHECK(old_terminal_id <> new_terminal_id),
+    CHECK((state = 'completed') = (completed_at IS NOT NULL)),
+    CHECK((state = 'cancelled') = (cancelled_at IS NOT NULL)),
+    CHECK((health_at IS NULL) = (health_passed IS NULL)),
+    CHECK((health_at IS NULL) = (health_by IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_planned_handoff_per_source
+ON terminal_handoff(old_terminal_id) WHERE state = 'planned';
+CREATE UNIQUE INDEX IF NOT EXISTS one_planned_handoff_per_target
+ON terminal_handoff(new_terminal_id) WHERE state = 'planned';
+CREATE INDEX IF NOT EXISTS handoffs_by_site
+ON terminal_handoff(site, state, created_at, handoff_id);
 
 CREATE TABLE IF NOT EXISTS staff_session (
     digest TEXT PRIMARY KEY,
@@ -105,6 +140,8 @@ CREATE TABLE IF NOT EXISTS permit (
     reason TEXT NOT NULL,
     requested_by TEXT NOT NULL REFERENCES staff(username),
     reviewed_by TEXT REFERENCES staff(username),
+    handed_off TEXT NOT NULL DEFAULT 'none'
+        CHECK(handed_off IN ('none', 'reviewer_required', 'pending_review', 'invalidated')),
     state TEXT NOT NULL CHECK(state IN ('submitted', 'approved', 'cancelled', 'collected', 'expired')),
     pickup_digest TEXT UNIQUE,
     failed_pickups INTEGER NOT NULL DEFAULT 0 CHECK(failed_pickups >= 0),
@@ -122,6 +159,19 @@ CREATE INDEX IF NOT EXISTS open_permits_by_site ON permit(site, state, created_a
 WHERE state IN ('submitted', 'approved');
 CREATE INDEX IF NOT EXISTS open_permits_by_terminal ON permit(terminal_id)
 WHERE state IN ('submitted', 'approved');
+CREATE INDEX IF NOT EXISTS relabelled_permits ON permit(site, handed_off)
+WHERE handed_off <> 'none';
+
+CREATE TABLE IF NOT EXISTS handoff_requeue (
+    permit_id TEXT PRIMARY KEY REFERENCES permit(permit_id),
+    handoff_id TEXT NOT NULL REFERENCES terminal_handoff(handoff_id),
+    previous_terminal_id TEXT NOT NULL REFERENCES terminal(terminal_id),
+    previous_terminal_revision INTEGER NOT NULL,
+    new_terminal_id TEXT NOT NULL REFERENCES terminal(terminal_id),
+    new_terminal_revision INTEGER NOT NULL,
+    original_expires_at INTEGER NOT NULL,
+    new_pickup_digest TEXT
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS throttle (
     bucket TEXT NOT NULL,

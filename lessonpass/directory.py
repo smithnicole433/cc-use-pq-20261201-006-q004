@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlite3 import Row
 
-from . import audit, crypto, desk, sessions, throttle
+from . import audit, crypto, desk, handoff, sessions, throttle
 from .protocol import conflict, missing
 from .sessions import StaffActor
 from .storage import Transaction
@@ -112,6 +112,7 @@ def set_site_enabled(tx: Transaction, actor: StaffActor, *, site: str, enabled: 
             sessions.close_seats(tx, "site_disabled", site=site)
             sessions.close_challenges(tx, site=site)
             desk.cancel_scope(tx, "site_disabled", actor=actor.username, site=site)
+            handoff.cancel_pending(tx, actor=actor.username, cause="site_disabled", site=site)
         audit.record(
             tx, "site_availability_changed", actor=actor.username, subject=site, site=site,
             detail={"enabled": enabled},
@@ -263,7 +264,7 @@ def roster(tx: Transaction, actor: StaffActor, *, site: str, after: str, limit: 
 def public_terminal(row: Row) -> dict:
     return {
         "terminal_id": row["terminal_id"], "site": row["site"], "label": row["label"],
-        "enabled": bool(row["enabled"]), "revision": row["revision"],
+        "enabled": bool(row["enabled"]), "staged": bool(row["staged"]), "revision": row["revision"],
     }
 
 
@@ -293,11 +294,14 @@ def terminal_cleanup(tx: Transaction, actor: StaffActor, terminal: Row, cause: s
     sessions.close_seats(tx, cause, terminal_id=terminal_id)
     sessions.close_challenges(tx, terminal_id=terminal_id)
     desk.cancel_scope(tx, cause, actor=actor.username, terminal_id=terminal_id)
+    handoff.cancel_pending(tx, actor=actor.username, cause=cause, terminal_id=terminal_id)
 
 
 def retire_terminal(tx: Transaction, actor: StaffActor, *, terminal_id: str) -> dict:
     actor.require_owner()
     terminal = get_terminal(tx, terminal_id)
+    if terminal["staged"]:
+        raise conflict("terminal_staged", "该设备正在准备交接，请先取消交接再停用")
     if terminal["enabled"]:
         tx.execute("UPDATE terminal SET enabled=0, revision=revision+1 WHERE terminal_id=?", (terminal_id,))
         terminal_cleanup(tx, actor, terminal, "terminal_retired")
@@ -310,6 +314,8 @@ def retire_terminal(tx: Transaction, actor: StaffActor, *, terminal_id: str) -> 
 def rotate_terminal(tx: Transaction, actor: StaffActor, *, terminal_id: str) -> dict:
     actor.require_owner()
     current = get_terminal(tx, terminal_id)
+    if current["staged"]:
+        raise conflict("terminal_staged", "该设备正在准备交接，请先取消交接再轮换凭据")
     if not current["enabled"] or not get_site(tx, current["site"])["enabled"]:
         raise conflict("terminal_unavailable", "只能更新可用终端的设备凭据")
     bearer = crypto.bearer()
